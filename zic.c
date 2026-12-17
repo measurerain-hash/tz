@@ -438,6 +438,14 @@ static struct zone *	zones;
 static ptrdiff_t	nzones;	/* number of zones */
 static ptrdiff_t	nzones_alloc;
 
+/* Hash table of zone names, for duplicate detection in inzone().
+   Entries are zone indexes plus one; zero means empty.
+   Without it, checking each Zone line against all previous zone
+   names makes zic quadratic in the number of zones.  */
+static ptrdiff_t *	zone_name_hash;
+static ptrdiff_t	zone_name_hash_alloc;  /* power of two, or zero */
+static ptrdiff_t	nzone_names;
+
 struct link {
 	int		l_filenum;
 	lineno		l_linenum;
@@ -1899,6 +1907,15 @@ rcomp(const void *cp1, const void *cp2)
   return strcmp(r1->r_name, r2->r_name);
 }
 
+/* Sort zone indexes by rule name.  */
+static int
+zrulecomp(const void *cp1, const void *cp2)
+{
+  ptrdiff_t i1 = *(ptrdiff_t const *) cp1;
+  ptrdiff_t i2 = *(ptrdiff_t const *) cp2;
+  return strcmp(zones[i1].z_rule, zones[i2].z_rule);
+}
+
 static void
 associate(void)
 {
@@ -1937,18 +1954,33 @@ associate(void)
 		zp->z_rules = NULL;
 		zp->z_nrules = 0;
 	}
-	for (base = 0; base < nrules; base = out) {
-		rp = &rules[base];
-		for (out = base + 1; out < nrules; ++out)
-			if (strcmp(rp->r_name, rules[out].r_name) != 0)
-				break;
-		for (i = 0; i < nzones; ++i) {
-			zp = &zones[i];
-			if (strcmp(zp->z_rule, rp->r_name) != 0)
-				continue;
-			zp->z_rules = rp;
-			zp->z_nrules = out - base;
+	/* Match zones to rule sets by merging the sorted rules with
+	   zone indexes sorted by rule name; scanning all zones for
+	   each distinct rule name would be quadratic.  */
+	if (0 < nzones && 0 < nrules) {
+		ptrdiff_t *zindex = xmalloc((size_t) nzones * sizeof *zindex);
+		ptrdiff_t zi = 0;
+		for (i = 0; i < nzones; ++i)
+			zindex[i] = i;
+		qsort(zindex, (size_t) nzones, sizeof *zindex, zrulecomp);
+		for (base = 0; base < nrules; base = out) {
+			rp = &rules[base];
+			for (out = base + 1; out < nrules; ++out)
+				if (strcmp(rp->r_name, rules[out].r_name) != 0)
+					break;
+			while (zi < nzones
+			       && strcmp(zones[zindex[zi]].z_rule,
+					 rp->r_name) < 0)
+				++zi;
+			for (j = zi; j < nzones
+			     && strcmp(zones[zindex[j]].z_rule,
+				       rp->r_name) == 0; ++j) {
+				zp = &zones[zindex[j]];
+				zp->z_rules = rp;
+				zp->z_nrules = out - base;
+			}
 		}
+		free(zindex);
 	}
 	for (i = 0; i < nzones; ++i) {
 		zp = &zones[i];
@@ -2236,6 +2268,68 @@ inrule(char **fields, int nfields)
 	rules[nrules++] = r;
 }
 
+static size_t
+zone_name_hash_value(char const *name)
+{
+  size_t h = 1469598103934665603ULL;
+  unsigned char const *p = (unsigned char const *) name;
+  while (*p) {
+    h ^= *p++;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* Return the index of the zone named NAME, or -1 if there is none.  */
+static ptrdiff_t
+zone_name_lookup(char const *name)
+{
+  if (zone_name_hash_alloc) {
+    size_t mask = (size_t) zone_name_hash_alloc - 1;
+    size_t i = zone_name_hash_value(name) & mask;
+    while (zone_name_hash[i]) {
+      ptrdiff_t zi = zone_name_hash[i] - 1;
+      if (strcmp(zones[zi].z_name, name) == 0)
+	return zi;
+      i = (i + 1) & mask;
+    }
+  }
+  return -1;
+}
+
+/* Record zones[ZI].z_name in the hash table.  */
+static void
+zone_name_record(ptrdiff_t zi)
+{
+  size_t mask, i;
+  if ((nzone_names + 1) * 2 > zone_name_hash_alloc) {
+    ptrdiff_t old_alloc = zone_name_hash_alloc;
+    ptrdiff_t *old_hash = zone_name_hash;
+    ptrdiff_t j;
+    zone_name_hash_alloc = old_alloc ? old_alloc * 2 : 1024;
+    zone_name_hash = xmalloc((size_t) zone_name_hash_alloc
+			     * sizeof *zone_name_hash);
+    memset(zone_name_hash, 0,
+	   (size_t) zone_name_hash_alloc * sizeof *zone_name_hash);
+    mask = (size_t) zone_name_hash_alloc - 1;
+    for (j = 0; j < old_alloc; ++j)
+      if (old_hash[j]) {
+	ptrdiff_t old_zi = old_hash[j] - 1;
+	i = zone_name_hash_value(zones[old_zi].z_name) & mask;
+	while (zone_name_hash[i])
+	  i = (i + 1) & mask;
+	zone_name_hash[i] = old_hash[j];
+      }
+    free(old_hash);
+  }
+  mask = (size_t) zone_name_hash_alloc - 1;
+  i = zone_name_hash_value(zones[zi].z_name) & mask;
+  while (zone_name_hash[i])
+    i = (i + 1) & mask;
+  zone_name_hash[i] = zi + 1;
+  ++nzone_names;
+}
+
 static bool
 inzone(char **fields, int nfields)
 {
@@ -2255,16 +2349,15 @@ inzone(char **fields, int nfields)
 		TZDEFRULES);
 	  return false;
 	}
-	for (i = 0; i < nzones; ++i)
-		if (zones[i].z_name != NULL &&
-			strcmp(zones[i].z_name, fields[ZF_NAME]) == 0) {
-				error(N_("duplicate zone name %s"
-					" (file \"%s\", line %"PRIdMAX")"),
-				      fields[ZF_NAME],
-				      filename(zones[i].z_filenum),
-				      zones[i].z_linenum);
-				return false;
-		}
+	i = zone_name_lookup(fields[ZF_NAME]);
+	if (0 <= i) {
+		error(N_("duplicate zone name %s"
+			" (file \"%s\", line %"PRIdMAX")"),
+		      fields[ZF_NAME],
+		      filename(zones[i].z_filenum),
+		      zones[i].z_linenum);
+		return false;
+	}
 	return inzsub(fields, nfields, false);
 }
 
@@ -2358,6 +2451,8 @@ inzsub(char **fields, int nfields, bool iscont)
 	}
 	zones = growalloc(zones, sizeof *zones, nzones, &nzones_alloc);
 	zones[nzones++] = z;
+	if (!iscont)
+	  zone_name_record(nzones - 1);
 	/*
 	** If there was an UNTIL field on this line,
 	** there's more information about the zone on the next line.
